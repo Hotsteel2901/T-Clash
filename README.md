@@ -4,18 +4,30 @@
 
 TClash 是使用 Rust 编写的 mihomo 终端客户端，支持鼠标点击、滚轮和纯键盘操作。界面、设置项、操作提示、错误信息与帮助均提供简体中文和英文。
 
+0.3.0 加入独立后台内核、异常退出恢复、脚本用 JSON 输出和多平台内嵌内核发布包。[验收清单](docs/v0.3.0-roadmap.md)
+
 0.2.0 新增分享链接导入、单配置覆写、订阅用量与批量热加载、节点收藏、请求排序和导出，以及控制器书签。 [上游功能对照](docs/feature-review.md)
+
+## 界面预览
+
+![TClash 中文概览：下载和上传趋势、当前策略和出口](docs/media/overview-zh.png)
+
+![终端实录：从概览切换到代理和请求，再打开连接详情](docs/media/demo.gif)
+
+截图和动图均录自 `tclash --demo`。节点、流量和请求来自内置样例，不是真实网络记录。参见[录制方法](docs/media/README.md)和[客户端启动与切页基准](docs/benchmarks/README.md)。
 
 ## 快速开始
 
-使用 Rust 1.88 或更新版本构建。交互演示使用样例数据，可直接查看界面。
+官方 0.3.0 发布包内嵌 mihomo。解压后运行 `tclash` 即可打开界面；未指定外部控制器且未发现后台内核时，会托管内嵌内核。用 `tclash core-version` 离线核对内嵌版本。Windows 上用 `tclash.exe`，Android 发布包面向 **Termux arm64**，建议 Android 14 或更新版本，不是 APK。发布矩阵包括 Windows x86_64、macOS x86_64/arm64、Linux x86_64/arm64 和 Android arm64。
+
+普通源码构建使用 Rust 1.88 或更新版本，默认不嵌入内核。交互演示不需要 mihomo。
 
 ```sh
 cargo build --release --locked
 ./target/release/tclash --demo --lang zh
 ```
 
-先从官方发布页安装适合当前系统的 mihomo，然后选择一种运行方式。 [mihomo Releases](https://github.com/MetaCubeX/mihomo/releases)
+普通构建也可使用独立的 [mihomo](https://github.com/MetaCubeX/mihomo/releases)；如需自行构建内嵌版本，请参见[打包说明](docs/build-release.md)。
 
 **托管本地内核**
 
@@ -24,6 +36,16 @@ cargo build --release --locked
 ```
 
 TClash 启动 mihomo 子进程，默认在 `127.0.0.1:9090` 提供带随机密钥的控制器。首次启动时使用混合端口 `7890` 和直连/拒绝示例策略。在 **配置 → 导入** 中选择 YAML 文件或订阅，再选择 **应用**。退出界面会停止该子进程。可用 `--controller` 指定其他回环端口，并在 YAML 中配置代理入站端口。
+
+**后台运行**
+
+```sh
+tclash daemon start
+tclash daemon status --json
+tclash daemon stop
+```
+
+后台内核不随 TUI 退出。TUI 和命令行在相同数据目录下默认连接后台实例；显式配置外部控制器会覆盖自动选择。普通构建可用 `tclash daemon start --core /path/to/mihomo`。
 
 **连接外部内核**
 
@@ -55,11 +77,13 @@ TClash 启动 mihomo 子进程，默认在 `127.0.0.1:9090` 提供带随机密�
 - 在 **工具 → 控制器** 中填写 `名称 | URL | 密钥环境变量名` 保存书签。密钥变量可留空，填写时使用 `TCLASH_` 前缀，例如 `TCLASH_LAB_SECRET`。书签保存变量名，连接时读取当前进程的值。切换会重新读取当前内核的节点、请求和日志。
 - **工具 → 路由规则** 显示内核公开的命中统计和规则状态。`x` 切换运行时规则。**工具 → DNS 查询** 的 `C` 和 `F` 分别清空 DNS 与 Fake-IP 缓存。**请求** 的 `s` 切换排序，`E` 导出当前筛选结果为 JSON。导出为新文件，时间字段使用 Unix 秒。
 - 本地备份导出到新文件。WebDAV 设置需填写完整的文件 URL，支持用 `TCLASH_WEBDAV_USERNAME` 和 `TCLASH_WEBDAV_PASSWORD` 提供凭据。恢复会原子替换本地配置与设置，内核配置可随后手动应用。
-- TUN 依赖内核和系统授予的网卡权限。GNOME 系统代理需要 Linux D-Bus 会话，停止或退出时会恢复 TClash 启用前的设置。地理库的下载和更新由 mihomo 执行。
+- TUN 依赖内核和系统授予的网卡权限。GNOME 系统代理需要 Linux D-Bus 会话；TClash 会尝试恢复自己改过且未被其他程序改动的设置。中断后可在 GNOME 会话中用 `tclash daemon recover` 检查待恢复状态。地理库的下载和更新由 mihomo 执行。
 
 默认数据目录为 `${XDG_CONFIG_HOME:-$HOME/.config}/tclash`，Windows 使用 `%APPDATA%\tclash`。可使用 `--data-dir` 为不同内核指定独立目录。
 
 ## 无交互命令
+
+带 `--json` 可获取结构化结果和标准错误输出，参见 [CLI 与 JSON 契约](docs/cli.md)。
 
 ```sh
 tclash --lang zh status

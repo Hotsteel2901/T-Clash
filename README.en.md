@@ -4,18 +4,30 @@
 
 TClash is a Rust terminal client for mihomo. It supports mouse clicks, wheel navigation, and keyboard-only use. The interface, settings, messages, errors, and help are available in English and Simplified Chinese.
 
+Version 0.3.0 adds a managed background core, crash recovery, machine-readable CLI output and multi-platform releases with an embedded core. [Acceptance checklist](docs/v0.3.0-roadmap.md)
+
 Version 0.2.0 adds share-link import, profile overlays, subscription usage and live batch updates, node favorites, request sorting and export, and controller bookmarks. [Upstream feature comparison](docs/feature-review.md)
+
+## Terminal preview
+
+![TClash Overview: download and upload history, active policy and selected exit](docs/media/overview-en.png)
+
+![Terminal recording: Overview, Proxies, Requests and a connection detail](docs/media/demo.gif)
+
+Both images come from `tclash --demo`; the nodes, traffic and requests are fixtures, not real network activity. See the [capture method](docs/media/README.md) and [client startup and navigation benchmarks](docs/benchmarks/README.md).
 
 ## Getting started
 
-Build with Rust 1.88 or newer. The interactive demo uses sample data.
+Official 0.3.0 packages embed mihomo. Extract the archive and run `tclash` to open the terminal UI. It starts the bundled core when no explicit external controller or local daemon is selected. Use `tclash core-version` to check the bundled version offline. Use `tclash.exe` on Windows; the Android package targets **Termux arm64** (Android 14 or newer recommended), not APK installation. The release matrix covers Windows x86_64, macOS x86_64/arm64, Linux x86_64/arm64 and Android arm64.
+
+Plain source builds require Rust 1.88 or newer and do not embed a core by default. The interactive demo does not require mihomo.
 
 ```sh
 cargo build --release --locked
 ./target/release/tclash --demo --lang en
 ```
 
-Install the mihomo build for your system from its official releases, then choose how to run it. [mihomo Releases](https://github.com/MetaCubeX/mihomo/releases)
+Plain builds can use a separate [mihomo release](https://github.com/MetaCubeX/mihomo/releases); to build your own embedded binary, see the [packaging guide](docs/build-release.md).
 
 **Manage a local core**
 
@@ -24,6 +36,16 @@ Install the mihomo build for your system from its official releases, then choose
 ```
 
 TClash starts a mihomo child process and protects its controller at `127.0.0.1:9090` with a random secret. First launch uses mixed port `7890` and a sample direct/reject group. In **Profiles → Import**, enter a YAML path or subscription URL, then select **Apply**. Exiting the TUI stops the child. Use `--controller` to choose a different loopback port and set inbound proxy ports in YAML.
+
+**Keep the core running in the background**
+
+```sh
+tclash daemon start
+tclash daemon status --json
+tclash daemon stop
+```
+
+The background core survives closing the UI. With the same data directory, the UI and controller commands discover it automatically unless you explicitly configure an external controller. Plain builds can use `tclash daemon start --core /path/to/mihomo`.
 
 **Connect to an external core**
 
@@ -55,11 +77,13 @@ Your existing service manages its process. TClash hot-loads profiles into the pr
 - In **Tools → Controllers**, enter `Name | URL | secret environment variable` to save a bookmark. The variable is optional. Use a name starting with `TCLASH_`, for example `TCLASH_LAB_SECRET`. Bookmarks store the variable name and read its value when connecting. Switching refreshes nodes, requests, and logs from the selected core.
 - **Tools → Routing rules** shows hit counts and state where the core exposes them. Press `x` to toggle a live rule. In **DNS queries**, `C` flushes DNS and `F` flushes Fake-IP. In **Requests**, `s` changes sorting and `E` exports the filtered view to a new JSON file. Timestamps use Unix seconds.
 - Local export writes to a new file. For WebDAV, enter the full file URL and provide credentials through `TCLASH_WEBDAV_USERNAME` and `TCLASH_WEBDAV_PASSWORD` if required. Restore replaces local profiles and settings atomically. Apply a profile afterward to load it into the core.
-- TUN requires the platform’s network device privileges. The GNOME system proxy requires a Linux D-Bus session. TClash restores the prior settings when it stops its core or exits. mihomo handles its geo data downloads and refreshes.
+- TUN requires the platform’s network device privileges. The GNOME system proxy requires a Linux D-Bus session. TClash attempts to restore the settings it changed without overwriting later external edits. Run `tclash daemon recover` from the GNOME session to check for pending restoration after an interruption. mihomo handles its geo data downloads and refreshes.
 
 The default data directory is `${XDG_CONFIG_HOME:-$HOME/.config}/tclash`, or `%APPDATA%\tclash` on Windows. Use `--data-dir` to keep separate state for multiple cores.
 
 ## Noninteractive commands
+
+Use `--json` for machine-readable results and errors; see the [CLI and JSON contract](docs/cli.md).
 
 ```sh
 tclash status

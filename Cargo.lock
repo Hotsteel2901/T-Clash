@@ -1339,15 +1339,17 @@ dependencies = [
 
 [[package]]
 name = "tclash"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
  "fs2",
  "futures-util",
+ "libc",
  "percent-encoding",
  "ratatui",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1609,6 +1611,7 @@ checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

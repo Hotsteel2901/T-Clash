@@ -1,0 +1,233 @@
+name: Test and build T-Clash
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish v<Cargo version> after all six packages pass (default main branch only)"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, exe: tclash.exe }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, exe: tclash }
+          - { os: macos-15, target: aarch64-apple-darwin, exe: tclash }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: tclash }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: tclash }
+          - { os: ubuntu-24.04, target: aarch64-linux-android, exe: tclash }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Select stable Rust
+        run: |
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc -Vv
+      - name: Style and packaging unit tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          python -m unittest discover -s scripts -p 'test_bundle.py'
+      - name: Test normal build on native runner
+        if: matrix.target != 'aarch64-linux-android'
+        run: cargo test --locked --all-targets --target "$TARGET"
+      - name: Configure Android NDK (T-Clash client API 24; bundled core targets API 34)
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          # Ubuntu 24.04 image has this NDK; install pinned revision if the image changes.
+          ndk="$ANDROID_HOME/ndk/27.3.13750724"
+          if [[ ! -d "$ndk" ]]; then sdkmanager --install 'ndk;27.3.13750724'; fi
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/aarch64-linux-android24-clang"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "NDK_READELF=$bin/llvm-readelf"
+          } >> "$GITHUB_ENV"
+      - name: Fetch and verify pinned input, then build with embedded core
+        run: |
+          python scripts/bundle.py fetch "$TARGET"
+          cargo build --locked --release --target "$TARGET" --features bundled-core
+      - name: Native version smoke (offline, no proxy changes)
+        if: matrix.target != 'aarch64-linux-android'
+        run: |
+          client="target/$TARGET/release/$EXE"
+          "$client" --version
+          # Run in isolation; never use real profiles/proxy settings.
+          home="$(mktemp -d)"
+          if [[ "$RUNNER_OS" == Windows ]]; then home="$(cygpath -w "$home")"; fi
+          HOME="$home" LOCALAPPDATA="$home" "$client" --lang en --json core-version > core-version.json
+          python -c 'import json,pathlib; d=json.load(open("core-version.json"))["data"]; tag=pathlib.Path("packaging/mihomo.lock").read_text().split()[0]; assert d["pinned_version"]==tag and tag in d["core_version"]'
+      - name: Validate Android ELF and interpreter, without claiming device execution
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          for binary in "target/$TARGET/release/$EXE" "target/mihomo/$TARGET/core"; do
+            "$NDK_READELF" -h "$binary" | grep -E 'Machine:.*AArch64'
+            "$NDK_READELF" -l "$binary" | grep -F '/system/bin/linker64'
+          done
+      - name: Pack and verify embedded bytes and source
+        run: |
+          python scripts/bundle.py source
+          python scripts/bundle.py pack "$TARGET" "target/$TARGET/release/$EXE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tclash-${{ matrix.target }}
+          path: target/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-release:
+    needs: test-and-package
+    if: github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: tclash-official-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: tclash-*
+          path: packages
+          merge-multiple: true
+      - name: Verify exact release inputs before any GitHub write
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, os, re, subprocess, tomllib
+          if subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() != os.environ["GITHUB_SHA"]:
+              raise SystemExit("checkout does not match the triggering commit")
+          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
+              raise SystemExit("only stable x.y.z versions may be published")
+          root = Path("packages")
+          rows = Path("packaging/mihomo.lock").read_text().splitlines()[1:]
+          targets = {row.split()[0] for row in rows}
+          want = {f"tclash-{version}-{t}" + (".zip" if "windows" in t else ".tar.gz") for t in targets}
+          if len(want) != 6 or {p.name for p in root.iterdir()} != want | {n+".sha256" for n in want}:
+              raise SystemExit("expected exactly six packages and six sidecars")
+          lines = []
+          for name in sorted(want):
+              archive, sidecar = root/name, root/(name+".sha256")
+              if any(p.is_symlink() or not p.is_file() for p in (archive, sidecar)) or not archive.stat().st_size:
+                  raise SystemExit("invalid package or sidecar: "+name)
+              with archive.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              line = digest+"  "+name
+              if sidecar.read_text(encoding="ascii").splitlines() != [line]:
+                  raise SystemExit("checksum mismatch: "+name)
+              lines.append(line)
+          (root/"SHA256SUMS").write_text("\n".join(lines)+"\n", encoding="ascii")
+          with open(os.environ["GITHUB_ENV"],"a",encoding="utf-8") as env:
+              print(f"RELEASE_TAG=v{version}", file=env)
+          PY
+      - name: Create exact tag, attach and verify all assets, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+
+          repo, sha, tag = (os.environ[k] for k in ("GITHUB_REPOSITORY","GITHUB_SHA","RELEASE_TAG"))
+          base = "https://api.github.com/repos/"+repo+"/"
+          uploads = "https://uploads.github.com/repos/"+repo+"/"
+          # Do not forward Authorization on redirects. All endpoints are at fixed origins.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def api(path, *, method="GET", body=None, file=None, missing_ok=False):
+              url = (uploads if file else base)+path
+              headers = {"Authorization":"Bearer "+os.environ["GH_TOKEN"], "Accept":"application/vnd.github+json",
+                         "User-Agent":"tclash-release", "X-GitHub-Api-Version":"2022-11-28"}
+              data = None
+              if file:
+                  headers["Content-Type"] = "application/octet-stream"
+                  data = file.read_bytes()
+              elif body is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              try:
+                  with client.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=150) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  if missing_ok and e.code == 404:
+                      return None
+                  raise SystemExit(f"GitHub {method} {path}: HTTP {e.code}; no retry or overwrite attempted") from None
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+          def tag_target_is_exact():
+              ref = api("git/ref/tags/"+tag)
+              return ref["object"]["type"] == "commit" and ref["object"]["sha"] == sha
+          def verify_assets(rid, expect):
+              assets = api(f"releases/{rid}/assets?per_page=100")
+              actual = {a["name"]:(a["size"], a.get("digest"), a["state"]) for a in assets}
+              require(len(assets)==len(expect) and actual==expect, "server asset set, size or SHA-256 mismatch; inspect release")
+
+          require(api("git/ref/heads/main")["object"]["sha"] == sha, "main advanced; dispatch the current commit instead")
+          require(api("git/ref/tags/"+tag, missing_ok=True) is None, "tag already exists; refusing to replace it")
+          # The tagged-release endpoint alone is not sufficient to check for all unpublished drafts.
+          page = 1
+          while True:
+              releases = api(f"releases?per_page=100&page={page}")
+              require(all(r["tag_name"] != tag for r in releases), "release/draft already exists; inspect manually")
+              if len(releases) < 100: break
+              page += 1
+
+          # Creation, never force-update. A competing creator gets a conflict.
+          api("git/refs",method="POST",body={"ref":"refs/tags/"+tag,"sha":sha})
+          require(tag_target_is_exact(), "tag no longer matches this workflow commit")
+          draft = api("releases",method="POST",body={"tag_name":tag,"target_commitish":sha,"name":"TClash "+tag,
+                      "draft":True,"prerelease":False,"generate_release_notes":True})
+          rid = draft["id"]
+          require(draft["draft"] and draft["tag_name"]==tag, "unexpected draft response; inspect manually")
+          packages = Path("packages")
+          files = sorted(p for p in packages.iterdir() if p.name=="SHA256SUMS" or p.name.endswith((".zip",".tar.gz")))
+          require(len(files)==7, "incomplete release asset set")
+          expect = {}
+          for p in files:
+              with p.open("rb") as f:
+                  digest = "sha256:"+hashlib.file_digest(f, "sha256").hexdigest()
+              expect[p.name] = (p.stat().st_size, digest, "uploaded")
+              api(f"releases/{rid}/assets?"+urllib.parse.urlencode({"name":p.name}),method="POST",file=p)
+          verify_assets(rid, expect)
+          require(api(f"releases/{rid}")["draft"] and tag_target_is_exact(), "release state changed; refusing publication")
+          result = api(f"releases/{rid}",method="PATCH",body={"draft":False})
+          require(not result["draft"] and result["published_at"] and result["tag_name"]==tag, "publication not confirmed")
+          verify_assets(rid, expect)
+          require(tag_target_is_exact(), "published tag no longer matches the verified commit")
+          print("Published", result["html_url"], "at", sha, "with six packages and SHA256SUMS.")
+          PY

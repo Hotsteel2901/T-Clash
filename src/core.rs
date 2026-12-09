@@ -3,17 +3,17 @@
 use crate::{
     api::Api,
     lang::{Fault, Result},
-    model::{CORE_FILE, Data, Profile, parse_yaml, private_dir, write_private},
+    model::{Data, Profile, parse_yaml, private_dir},
 };
 use serde_yaml_ng::Value;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Child, Stdio},
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 pub struct Managed {
     binary: PathBuf,
@@ -34,6 +34,10 @@ impl Managed {
         }
     }
 
+    pub fn controller(&self) -> (&str, &str) {
+        (&self.address, &self.secret)
+    }
+
     pub fn running(&self) -> bool {
         self.child.is_some()
     }
@@ -42,35 +46,17 @@ impl Managed {
         if self.child.is_some() {
             return Ok(None);
         }
-        let config = payload(data, data.active(), Some(self))?;
+        let config = payload(data, data.active(), Some(self.controller()))?;
         private_dir(&self.directory)?;
-        let config_path = self.directory.join(CORE_FILE);
-        write_private(&config_path, config.as_bytes(), true)?;
-
-        let log_path = self.directory.join("core.log");
-        write_private(&log_path, b"", true)?;
-        let log = File::options()
-            .append(true)
-            .open(log_path)
-            .map_err(Fault::io)?;
-        let stderr = log.try_clone().map_err(Fault::io)?;
-        let mut command = Command::new(&self.binary);
-        command
-            .arg("-d")
-            .arg(&self.directory)
-            .arg("-f")
-            .arg(config_path)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(stderr);
-        self.child = Some(command.spawn().map_err(|error| {
-            Fault::with(
-                "启动 mihomo 失败，请检查可执行文件路径",
-                "Could not start mihomo. Check the executable path",
-                error,
-            )
-        })?);
+        // The helper owns the actual child handle. Closing our private stdin pipe
+        // (including on a hard TUI/supervisor crash) asks it to stop and reap mihomo.
+        let mut input = tempfile::NamedTempFile::new_in(&self.directory).map_err(Fault::io)?;
+        input.write_all(config.as_bytes()).map_err(Fault::io)?;
+        self.child = Some(crate::runtime::spawn_guard(
+            &self.binary,
+            &self.directory,
+            input.path(),
+        )?);
         Ok(Some(config))
     }
 
@@ -109,25 +95,19 @@ impl Managed {
     }
 
     pub async fn stop(&mut self) -> Result<()> {
-        if let Some(mut child) = self.child.take() {
-            if child.try_wait().map_err(Fault::io)?.is_some() {
-                return Ok(());
-            }
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // Give mihomo a chance to clean up TUN routes and other resources.
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status()
-                    .await;
-                if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await
-                {
-                    result.map_err(Fault::io)?;
-                    return Ok(());
+        if let Some(child) = &mut self.child {
+            drop(child.stdin.take());
+            let until = tokio::time::Instant::now() + Duration::from_secs(6);
+            while child.try_wait().map_err(Fault::io)?.is_none() {
+                if tokio::time::Instant::now() >= until {
+                    return Err(Fault::new(
+                        "等待内核退出超时",
+                        "Timed out waiting for the core to stop",
+                    ));
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            child.kill().await.map_err(Fault::io)?;
+            self.child = None;
         }
         Ok(())
     }
@@ -153,7 +133,7 @@ fn tail(path: &Path) -> String {
 pub fn payload(
     data: &Data,
     profile: Option<&Profile>,
-    managed: Option<&Managed>,
+    controller: Option<(&str, &str)>,
 ) -> Result<String> {
     let mut config = parse_yaml(&data.config(profile)?)?;
     for key in [
@@ -170,12 +150,9 @@ pub fn payload(
     ] {
         config.remove(key);
     }
-    if let Some(managed) = managed {
-        config.insert(
-            Value::from("external-controller"),
-            Value::from(managed.address.as_str()),
-        );
-        config.insert(Value::from("secret"), Value::from(managed.secret.as_str()));
+    if let Some((address, secret)) = controller {
+        config.insert(Value::from("external-controller"), Value::from(address));
+        config.insert(Value::from("secret"), Value::from(secret));
     }
     serde_yaml_ng::to_string(&config).map_err(Fault::yaml)
 }
@@ -191,111 +168,30 @@ pub fn check_tun(api: &Api, enable: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-pub struct SystemProxy {
-    saved: Vec<(&'static str, &'static str, String)>,
-}
+// GNOME settings are shared by all TClash instances, not per data directory.
+pub use crate::runtime::SystemProxy;
 
-impl SystemProxy {
-    pub fn enabled(&self) -> bool {
-        !self.saved.is_empty()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn enable(&mut self, endpoint: &url::Url, bypass: &str, mixed: bool) -> Result<()> {
-        if !cfg!(target_os = "linux") || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-            return Err(Fault::new(
-                "此会话没有 GNOME 设置服务。命令行可用 tclash env",
-                "No GNOME settings service in this session. Use tclash env for a shell",
-            ));
-        }
-        let host = endpoint
-            .host_str()
-            .unwrap_or("127.0.0.1")
-            .trim_matches(['[', ']']);
-        let port = endpoint.port_or_known_default().unwrap_or(80).to_string();
-        let ignore = bypass
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(gvariant_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let host = gvariant_string(host);
-        let mut settings = vec![
-            (
-                "org.gnome.system.proxy",
-                "ignore-hosts",
-                format!("[{ignore}]"),
-            ),
-            ("org.gnome.system.proxy.http", "host", host.clone()),
-            ("org.gnome.system.proxy.http", "port", port.clone()),
-            ("org.gnome.system.proxy.https", "host", host.clone()),
-            ("org.gnome.system.proxy.https", "port", port.clone()),
-            (
-                "org.gnome.system.proxy.socks",
-                "host",
-                if mixed { host } else { "''".into() },
-            ),
-            (
-                "org.gnome.system.proxy.socks",
-                "port",
-                if mixed { port } else { "0".into() },
-            ),
-            ("org.gnome.system.proxy", "mode", "'manual'".into()),
-        ];
-        let saved = settings
-            .iter()
-            .map(|(schema, key, _)| {
-                settings_command("get", schema, key, None).map(|value| (*schema, *key, value))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.saved = saved;
-        for (schema, key, value) in settings.drain(..) {
-            if let Err(error) = settings_command("set", schema, key, Some(&value)) {
-                let _ = self.restore();
-                return Err(error);
-            }
-        }
-        Ok(())
+    #[test]
+    fn only_owned_controller_credentials_survive_profile_reload() {
+        let data = Data {
+            overrides: "external-controller: 0.0.0.0:9999\nsecret: from-profile\nexternal-controller-unix: /tmp/example.sock\n".into(),
+            ..Data::default()
+        };
+        let config =
+            parse_yaml(&payload(&data, None, Some(("127.0.0.1:9090", "session-secret"))).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["external-controller"].as_str(),
+            Some("127.0.0.1:9090")
+        );
+        assert_eq!(config["secret"].as_str(), Some("session-secret"));
+        assert!(!config.contains_key("external-controller-unix"));
+        let external = parse_yaml(&payload(&data, None, None).unwrap()).unwrap();
+        assert!(!external.contains_key("external-controller"));
+        assert!(!external.contains_key("secret"));
     }
-
-    pub fn restore(&mut self) -> Result<()> {
-        let mut failure = None;
-        self.saved.retain(|(schema, key, value)| {
-            if let Err(error) = settings_command("set", schema, key, Some(value)) {
-                failure = Some(error);
-                true
-            } else {
-                false
-            }
-        });
-        failure.map_or(Ok(()), Err)
-    }
-}
-
-impl Drop for SystemProxy {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
-fn settings_command(action: &str, schema: &str, key: &str, value: Option<&str>) -> Result<String> {
-    let mut command = std::process::Command::new("gsettings");
-    command.args([action, schema, key]);
-    if let Some(value) = value {
-        command.arg(value);
-    }
-    let output = command.output().map_err(Fault::io)?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(Fault::with(
-            "无法更新 GNOME 系统代理",
-            "Could not update GNOME system proxy",
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().into())
-}
-
-fn gvariant_string(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }

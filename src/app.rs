@@ -521,6 +521,7 @@ pub struct App {
     pub store: Store,
     pub api: Api,
     pub managed: Option<Managed>,
+    daemon_controller: Option<(String, String)>,
     pub current_controller: Option<String>,
     pub reconnect_requested: bool,
     pub system_proxy: SystemProxy,
@@ -579,6 +580,7 @@ impl App {
             store,
             api,
             managed,
+            daemon_controller: None,
             current_controller: None,
             reconnect_requested: false,
             lang,
@@ -631,6 +633,22 @@ impl App {
             last_sync: Instant::now() - Duration::from_secs(20),
             last_demo: Instant::now(),
         }
+    }
+
+    /// An attached background core is not ours to stop, but its authenticated
+    /// loopback controller must survive profile switches and rollback payloads.
+    pub fn set_daemon_secret(&mut self, secret: String) -> Result<()> {
+        self.daemon_controller = Some((self.api.managed_address()?, secret));
+        Ok(())
+    }
+
+    fn profile_yaml(&self, profile: &Profile) -> Result<String> {
+        let controller = self.managed.as_ref().map(Managed::controller).or_else(|| {
+            self.daemon_controller
+                .as_ref()
+                .map(|(a, s)| (a.as_str(), s.as_str()))
+        });
+        core::payload(&self.store.data, Some(profile), controller)
     }
 
     pub fn initialize(&mut self) {
@@ -872,6 +890,11 @@ impl App {
                 }
             }
             Update::Offline(error) => {
+                if self.system_proxy.enabled()
+                    && let Err(fault) = self.system_proxy.restore()
+                {
+                    self.fail(fault);
+                }
                 self.live = false;
                 self.last_connections = None;
                 if self.managed.is_none() {
@@ -1012,7 +1035,8 @@ impl App {
         if let Some(error) = self.managed.as_mut().and_then(Managed::check) {
             self.live = false;
             self.active_profile = None;
-            self.fail(error);
+            let restore = self.system_proxy.restore();
+            self.fail(restore.err().unwrap_or(error));
             changed = true;
         }
         if self.demo && self.last_demo.elapsed() >= Duration::from_secs(1) {
@@ -1235,6 +1259,7 @@ impl App {
             refresh.abort();
         }
         self.api = api;
+        self.daemon_controller = None;
         self.current_controller = Some(name);
         self.reconnect_requested = true;
         self.live = false;
@@ -1305,7 +1330,7 @@ impl App {
             && self.store.data.active.as_ref() == Some(id)
             && let Some(profile) = self.store.data.profile(id)
         {
-            let yaml = core::payload(&self.store.data, Some(profile), self.managed.as_ref())?;
+            let yaml = self.profile_yaml(profile)?;
             let active = ActiveProfile {
                 id: Some(id.clone()),
                 yaml,
@@ -1962,7 +1987,7 @@ impl App {
         let profile = self.profile()?;
         let active = ActiveProfile {
             id: Some(profile.id.clone()),
-            yaml: core::payload(&self.store.data, Some(profile), self.managed.as_ref())?,
+            yaml: self.profile_yaml(profile)?,
         };
         if self.demo {
             self.apply_outcome(Done::Applied(active))?;
@@ -1978,7 +2003,7 @@ impl App {
 
     fn validate_profile(&mut self) -> Result<()> {
         let profile = self.profile()?;
-        let yaml = core::payload(&self.store.data, Some(profile), self.managed.as_ref())?;
+        let yaml = self.profile_yaml(profile)?;
         if self.demo {
             self.succeed("有效 YAML 格式正确", "Effective YAML parsed successfully");
         } else {
