@@ -75,8 +75,14 @@ fn fixture(
                     Err(e) => panic!("fixture did not receive expected request: {e}"),
                 }
             };
+            // Winsock can inherit the listening socket's nonblocking mode.
+            // The fixture's buffered HTTP parser needs a blocking stream with a timeout.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut reader = BufReader::new(&stream);
             let mut lines = Vec::new();
